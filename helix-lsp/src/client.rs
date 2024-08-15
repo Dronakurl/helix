@@ -4,31 +4,23 @@ use crate::{
     transport::{Payload, Transport},
     Call, Error, LanguageServerId, OffsetEncoding, Result,
 };
-use log::info;
 
 use crate::lsp::{
     self, notification::DidChangeWorkspaceFolders, CodeActionCapabilityResolveSupport,
     DidChangeWorkspaceFoldersParams, OneOf, PositionEncodingKind, SignatureHelp, Url,
     WorkspaceFolder, WorkspaceFoldersChangeEvent,
 };
-use helix_core::{
-    find_workspace,
-    syntax::config::{LanguageServerFeature, RootMarkers},
-    ChangeSet, Rope,
-};
+use helix_core::{find_workspace, syntax::LanguageServerFeature, ChangeSet, Rope};
 use helix_loader::VERSION_AND_GIT_HASH;
 use helix_stdx::path;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::HashMap, path::PathBuf};
-use std::{
-    ffi::OsStr,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
 };
+use std::{collections::HashMap, path::PathBuf};
 use std::{future::Future, sync::OnceLock};
 use std::{path::Path, process::Stdio};
 use tokio::{
@@ -40,15 +32,17 @@ use tokio::{
     },
 };
 
-fn workspace_for_uri(uri: lsp::Url) -> WorkspaceFolder {
+fn workspace_for_path(path: &Path) -> WorkspaceFolder {
+    let name = path
+        .iter()
+        .last()
+        .expect("workspace paths should be non-empty")
+        .to_string_lossy()
+        .to_string();
+
     lsp::WorkspaceFolder {
-        name: uri
-            .path()
-            .rsplit('/')
-            .find(|segment| !segment.is_empty())
-            .map(|basename| basename.to_string())
-            .unwrap_or_default(),
-        uri,
+        name,
+        uri: lsp::Url::from_file_path(path).expect("absolute paths can be converted to `Url`s"),
     }
 }
 
@@ -64,10 +58,8 @@ pub struct Client {
     config: Option<Value>,
     root_path: std::path::PathBuf,
     root_uri: Option<lsp::Url>,
-    workspace_folders: Mutex<Vec<lsp::WorkspaceFolder>>,
+    workspace_folders: Mutex<Vec<PathBuf>>,
     initialize_notify: Arc<Notify>,
-    /// Notified by the transport once `exit` has been flushed to the server's stdin.
-    shutdown_flushed: Arc<Notify>,
     /// workspace folders added while the server is still initializing
     req_timeout: u64,
 }
@@ -75,9 +67,9 @@ pub struct Client {
 impl Client {
     pub fn try_add_doc(
         self: &Arc<Self>,
-        root_markers: &RootMarkers,
+        root_markers: &[String],
         manual_roots: &[PathBuf],
-        doc_path: Option<&std::path::Path>,
+        doc_path: Option<&std::path::PathBuf>,
         may_support_workspace: bool,
     ) -> bool {
         let (workspace, workspace_is_cwd) = find_workspace();
@@ -91,16 +83,13 @@ impl Client {
             &workspace,
             workspace_is_cwd,
         );
-        let root_uri = root
-            .as_ref()
-            .and_then(|root| lsp::Url::from_file_path(root).ok());
 
-        if self.root_path == root.unwrap_or(workspace)
-            || root_uri.as_ref().is_some_and(|root_uri| {
+        if &self.root_path == root.as_ref().unwrap_or(&workspace)
+            || root.as_ref().is_some_and(|root| {
                 self.workspace_folders
                     .lock()
                     .iter()
-                    .any(|workspace| &workspace.uri == root_uri)
+                    .any(|workspace| workspace == root)
             })
         {
             // workspace URI is already registered so we can use this client
@@ -124,15 +113,16 @@ impl Client {
             // wait and see if anyone ever runs into it.
             tokio::spawn(async move {
                 client.initialize_notify.notified().await;
-                if let Some(workspace_folders_caps) = client
+                if let Some((workspace_folders_caps, root)) = client
                     .capabilities()
                     .workspace
                     .as_ref()
                     .and_then(|cap| cap.workspace_folders.as_ref())
                     .filter(|cap| cap.supported.unwrap_or(false))
+                    .zip(root)
                 {
                     client.add_workspace_folder(
-                        root_uri,
+                        root,
                         workspace_folders_caps.change_notifications.as_ref(),
                     );
                 }
@@ -140,16 +130,14 @@ impl Client {
             return true;
         };
 
-        if let Some(workspace_folders_caps) = capabilities
+        if let Some((workspace_folders_caps, root)) = capabilities
             .workspace
             .as_ref()
             .and_then(|cap| cap.workspace_folders.as_ref())
             .filter(|cap| cap.supported.unwrap_or(false))
+            .zip(root)
         {
-            self.add_workspace_folder(
-                root_uri,
-                workspace_folders_caps.change_notifications.as_ref(),
-            );
+            self.add_workspace_folder(root, workspace_folders_caps.change_notifications.as_ref());
             true
         } else {
             // the server doesn't support multi workspaces, we need a new client
@@ -159,52 +147,19 @@ impl Client {
 
     fn add_workspace_folder(
         &self,
-        root_uri: Option<lsp::Url>,
+        root: PathBuf,
         change_notifications: Option<&OneOf<bool, String>>,
     ) {
-        // root_uri is None just means that there isn't really any LSP workspace
-        // associated with this file. For servers that support multiple workspaces
-        // there is just one server so we can always just use that shared instance.
-        // No need to add a new workspace root here as there is no logical root for this file
-        // let the server deal with this
-        let Some(root_uri) = root_uri else {
-            return;
-        };
-
+        let workspace = workspace_for_path(&root);
         // server supports workspace folders, let's add the new root to the list
-        self.workspace_folders
-            .lock()
-            .push(workspace_for_uri(root_uri.clone()));
+        self.workspace_folders.lock().push(root);
         if Some(&OneOf::Left(false)) == change_notifications {
             // server specifically opted out of DidWorkspaceChange notifications
             // let's assume the server will request the workspace folders itself
             // and that we can therefore reuse the client (but are done now)
             return;
         }
-        self.did_change_workspace(vec![workspace_for_uri(root_uri)], Vec::new())
-    }
-
-    /// Merge FormattingOptions with 'config.format' and return it
-    fn get_merged_formatting_options(
-        &self,
-        options: lsp::FormattingOptions,
-    ) -> lsp::FormattingOptions {
-        let config_format = self
-            .config
-            .as_ref()
-            .and_then(|cfg| cfg.get("format"))
-            .and_then(|fmt| HashMap::<String, lsp::FormattingProperty>::deserialize(fmt).ok());
-
-        if let Some(mut properties) = config_format {
-            // passed in options take precedence over 'config.format'
-            properties.extend(options.properties);
-            lsp::FormattingOptions {
-                properties,
-                ..options
-            }
-        } else {
-            options
-        }
+        tokio::spawn(self.did_change_workspace(vec![workspace], Vec::new()));
     }
 
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -212,9 +167,9 @@ impl Client {
         cmd: &str,
         args: &[String],
         config: Option<Value>,
-        server_environment: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
-        root_path: PathBuf,
-        root_uri: Option<lsp::Url>,
+        server_environment: HashMap<String, String>,
+        root: Option<PathBuf>,
+        workspace: PathBuf,
         id: LanguageServerId,
         name: String,
         req_timeout: u64,
@@ -223,7 +178,6 @@ impl Client {
         UnboundedReceiver<(LanguageServerId, Call)>,
         Arc<Notify>,
     )> {
-        info!("Starting lsp {name:?} in root {root_path:?}");
         // Resolve path to the binary
         let cmd = helix_stdx::env::which(cmd)?;
 
@@ -233,7 +187,6 @@ impl Client {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .current_dir(&root_path)
             // make sure the process is reaped on drop
             .kill_on_drop(true)
             .spawn();
@@ -245,13 +198,16 @@ impl Client {
         let reader = BufReader::new(process.stdout.take().expect("Failed to open stdout"));
         let stderr = BufReader::new(process.stderr.take().expect("Failed to open stderr"));
 
-        let (server_rx, server_tx, initialize_notify, shutdown_flushed) =
+        let (server_rx, server_tx, initialize_notify) =
             Transport::start(reader, writer, stderr, id, name.clone());
 
-        let workspace_folders = root_uri
-            .clone()
-            .map(|root| vec![workspace_for_uri(root)])
-            .unwrap_or_default();
+        let workspace_folders = root.clone().into_iter().collect();
+        let root_uri = root.clone().map(|root| {
+            lsp::Url::from_file_path(root).expect("absolute paths can be converted to `Url`s")
+        });
+        // `root_uri` and `workspace_folder` can be empty in case there is no workspace
+        // `root_url` can not, use `workspace` as a fallback
+        let root_path = root.unwrap_or(workspace);
 
         let client = Self {
             id,
@@ -267,7 +223,6 @@ impl Client {
             root_uri,
             workspace_folders: Mutex::new(workspace_folders),
             initialize_notify: initialize_notify.clone(),
-            shutdown_flushed,
         };
 
         Ok((client, server_rx, initialize_notify))
@@ -370,7 +325,6 @@ impl Client {
                         | CodeActionProviderCapability::Options(_),
                 )
             ),
-            LanguageServerFeature::DocumentLinks => capabilities.document_link_provider.is_some(),
             LanguageServerFeature::WorkspaceCommand => {
                 capabilities.execute_command_provider.is_some()
             }
@@ -383,7 +337,6 @@ impl Client {
                 Some(OneOf::Left(true) | OneOf::Right(_))
             ),
             LanguageServerFeature::Diagnostics => true, // there's no extra server capability
-            LanguageServerFeature::PullDiagnostics => capabilities.diagnostic_provider.is_some(),
             LanguageServerFeature::RenameSymbol => matches!(
                 capabilities.rename_provider,
                 Some(OneOf::Left(true)) | Some(OneOf::Right(_))
@@ -391,21 +344,6 @@ impl Client {
             LanguageServerFeature::InlayHints => matches!(
                 capabilities.inlay_hint_provider,
                 Some(OneOf::Left(true) | OneOf::Right(InlayHintServerCapabilities::Options(_)))
-            ),
-            LanguageServerFeature::DocumentColors => matches!(
-                capabilities.color_provider,
-                Some(
-                    ColorProviderCapability::Simple(true)
-                        | ColorProviderCapability::ColorProvider(_)
-                        | ColorProviderCapability::Options(_)
-                )
-            ),
-            LanguageServerFeature::CallHierarchy => matches!(
-                capabilities.call_hierarchy_provider,
-                Some(
-                    CallHierarchyServerCapability::Simple(true)
-                        | CallHierarchyServerCapability::Options(_)
-                )
             ),
         }
     }
@@ -430,17 +368,31 @@ impl Client {
         self.config.as_ref()
     }
 
-    pub async fn workspace_folders(
-        &self,
-    ) -> parking_lot::MutexGuard<'_, Vec<lsp::WorkspaceFolder>> {
-        self.workspace_folders.lock()
+    pub async fn workspace_folders(&self) -> Vec<lsp::WorkspaceFolder> {
+        self.workspace_folders
+            .lock()
+            .iter()
+            .map(|path| workspace_for_path(path))
+            .collect()
+    }
+
+    /// Execute a RPC request on the language server.
+    async fn request<R: lsp::request::Request>(&self, params: R::Params) -> Result<R::Result>
+    where
+        R::Params: serde::Serialize,
+        R::Result: core::fmt::Debug, // TODO: temporary
+    {
+        // a future that resolves into the response
+        let json = self.call::<R>(params).await?;
+        let response = serde_json::from_value(json)?;
+        Ok(response)
     }
 
     /// Execute a RPC request on the language server.
     fn call<R: lsp::request::Request>(
         &self,
         params: R::Params,
-    ) -> impl Future<Output = Result<R::Result>>
+    ) -> impl Future<Output = Result<Value>>
     where
         R::Params: serde::Serialize,
     {
@@ -450,7 +402,7 @@ impl Client {
     fn call_with_ref<R: lsp::request::Request>(
         &self,
         params: &R::Params,
-    ) -> impl Future<Output = Result<R::Result>>
+    ) -> impl Future<Output = Result<Value>>
     where
         R::Params: serde::Serialize,
     {
@@ -461,77 +413,66 @@ impl Client {
         &self,
         params: &R::Params,
         timeout_secs: u64,
-    ) -> impl Future<Output = Result<R::Result>>
+    ) -> impl Future<Output = Result<Value>>
     where
         R::Params: serde::Serialize,
     {
         let server_tx = self.server_tx.clone();
         let id = self.next_request_id();
 
-        // It's important that this is not part of the future so that it gets executed right away
-        // and the request order stays consistent.
-        let rx = serde_json::to_value(params)
-            .map_err(Error::from)
-            .and_then(|params| {
-                let request = jsonrpc::MethodCall {
-                    jsonrpc: Some(jsonrpc::Version::V2),
-                    id: id.clone(),
-                    method: R::METHOD.to_string(),
-                    params: Self::value_into_params(params),
-                };
-                let (tx, rx) = channel::<Result<Value>>(1);
-                server_tx
-                    .send(Payload::Request {
-                        chan: tx,
-                        value: request,
-                    })
-                    .map_err(|e| Error::Other(e.into()))?;
-                Ok(rx)
-            });
-
+        let params = serde_json::to_value(params);
         async move {
             use std::time::Duration;
             use tokio::time::timeout;
+
+            let request = jsonrpc::MethodCall {
+                jsonrpc: Some(jsonrpc::Version::V2),
+                id: id.clone(),
+                method: R::METHOD.to_string(),
+                params: Self::value_into_params(params?),
+            };
+
+            let (tx, mut rx) = channel::<Result<Value>>(1);
+
+            server_tx
+                .send(Payload::Request {
+                    chan: tx,
+                    value: request,
+                })
+                .map_err(|e| Error::Other(e.into()))?;
+
             // TODO: delay other calls until initialize success
-            timeout(Duration::from_secs(timeout_secs), rx?.recv())
+            timeout(Duration::from_secs(timeout_secs), rx.recv())
                 .await
                 .map_err(|_| Error::Timeout(id))? // return Timeout
                 .ok_or(Error::StreamClosed)?
-                .and_then(|value| serde_json::from_value(value).map_err(Into::into))
         }
     }
 
     /// Send a RPC notification to the language server.
-    pub fn notify<R: lsp::notification::Notification>(&self, params: R::Params)
+    pub fn notify<R: lsp::notification::Notification>(
+        &self,
+        params: R::Params,
+    ) -> impl Future<Output = Result<()>>
     where
         R::Params: serde::Serialize,
     {
         let server_tx = self.server_tx.clone();
 
-        let params = match serde_json::to_value(params) {
-            Ok(params) => params,
-            Err(err) => {
-                log::error!(
-                    "Failed to serialize params for notification '{}' for server '{}': {err}",
-                    R::METHOD,
-                    self.name,
-                );
-                return;
-            }
-        };
+        async move {
+            let params = serde_json::to_value(params)?;
 
-        let notification = jsonrpc::Notification {
-            jsonrpc: Some(jsonrpc::Version::V2),
-            method: R::METHOD.to_string(),
-            params: Self::value_into_params(params),
-        };
+            let notification = jsonrpc::Notification {
+                jsonrpc: Some(jsonrpc::Version::V2),
+                method: R::METHOD.to_string(),
+                params: Self::value_into_params(params),
+            };
 
-        if let Err(err) = server_tx.send(Payload::Notification(notification)) {
-            log::error!(
-                "Failed to send notification '{}' to server '{}': {err}",
-                R::METHOD,
-                self.name
-            );
+            server_tx
+                .send(Payload::Notification(notification))
+                .map_err(|e| Error::Other(e.into()))?;
+
+            Ok(())
         }
     }
 
@@ -540,29 +481,31 @@ impl Client {
         &self,
         id: jsonrpc::Id,
         result: core::result::Result<Value, jsonrpc::Error>,
-    ) -> Result<()> {
+    ) -> impl Future<Output = Result<()>> {
         use jsonrpc::{Failure, Output, Success, Version};
 
         let server_tx = self.server_tx.clone();
 
-        let output = match result {
-            Ok(result) => Output::Success(Success {
-                jsonrpc: Some(Version::V2),
-                id,
-                result,
-            }),
-            Err(error) => Output::Failure(Failure {
-                jsonrpc: Some(Version::V2),
-                id,
-                error,
-            }),
-        };
+        async move {
+            let output = match result {
+                Ok(result) => Output::Success(Success {
+                    jsonrpc: Some(Version::V2),
+                    id,
+                    result: serde_json::to_value(result)?,
+                }),
+                Err(error) => Output::Failure(Failure {
+                    jsonrpc: Some(Version::V2),
+                    id,
+                    error,
+                }),
+            };
 
-        server_tx
-            .send(Payload::Response(output))
-            .map_err(|e| Error::Other(e.into()))?;
+            server_tx
+                .send(Payload::Response(output))
+                .map_err(|e| Error::Other(e.into()))?;
 
-        Ok(())
+            Ok(())
+        }
     }
 
     // -------------------------------------------------------------------------------------------
@@ -574,15 +517,10 @@ impl Client {
             log::info!("Using custom LSP config: {}", config);
         }
 
-        let goto = Some(lsp::GotoCapability {
-            dynamic_registration: Some(false),
-            link_support: Some(true),
-        });
-
         #[allow(deprecated)]
         let params = lsp::InitializeParams {
             process_id: Some(std::process::id()),
-            workspace_folders: Some(self.workspace_folders.lock().clone()),
+            workspace_folders: Some(self.workspace_folders().await),
             // root_path is obsolete, but some clients like pyright still use it so we specify both.
             // clients will prefer _uri if possible
             root_path: self.root_path.to_str().map(|path| path.to_owned()),
@@ -598,9 +536,6 @@ impl Client {
                     apply_edit: Some(true),
                     symbol: Some(lsp::WorkspaceSymbolClientCapabilities {
                         dynamic_registration: Some(false),
-                        symbol_kind: Some(lsp::SymbolKindCapability {
-                            value_set: Some(lsp::SymbolKind::all()),
-                        }),
                         ..Default::default()
                     }),
                     execute_command: Some(lsp::DynamicRegistrationClientCapabilities {
@@ -622,19 +557,12 @@ impl Client {
                     }),
                     did_change_watched_files: Some(lsp::DidChangeWatchedFilesClientCapabilities {
                         dynamic_registration: Some(true),
-                        relative_pattern_support: Some(true),
+                        relative_pattern_support: Some(false),
                     }),
                     file_operations: Some(lsp::WorkspaceFileOperationsClientCapabilities {
-                        will_create: Some(true),
-                        did_create: Some(true),
                         will_rename: Some(true),
                         did_rename: Some(true),
-                        will_delete: Some(true),
-                        did_delete: Some(true),
                         ..Default::default()
-                    }),
-                    diagnostic: Some(lsp::DiagnosticWorkspaceClientCapabilities {
-                        refresh_support: Some(true),
                     }),
                     ..Default::default()
                 }),
@@ -657,21 +585,10 @@ impl Client {
                             ..Default::default()
                         }),
                         completion_item_kind: Some(lsp::CompletionItemKindCapability {
-                            value_set: Some(lsp::CompletionItemKind::all()),
+                            ..Default::default()
                         }),
-                        context_support: Some(true),
+                        context_support: None, // additional context information Some(true)
                         ..Default::default()
-                    }),
-                    synchronization: Some(lsp::TextDocumentSyncClientCapabilities {
-                        did_save: Some(true),
-                        ..Default::default()
-                    }),
-                    declaration: goto,
-                    definition: goto,
-                    type_definition: goto,
-                    implementation: goto,
-                    color_provider: Some(lsp::DocumentColorClientCapabilities {
-                        dynamic_registration: Some(false),
                     }),
                     hover: Some(lsp::HoverClientCapabilities {
                         // if not specified, rust-analyzer returns plaintext marked as markdown but
@@ -710,7 +627,6 @@ impl Client {
                                     lsp::CodeActionKind::REFACTOR_REWRITE,
                                     lsp::CodeActionKind::SOURCE,
                                     lsp::CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
-                                    lsp::CodeActionKind::SOURCE_FIX_ALL,
                                 ]
                                 .iter()
                                 .map(|kind| kind.as_str().to_string())
@@ -724,10 +640,6 @@ impl Client {
                             properties: vec!["edit".to_owned(), "command".to_owned()],
                         }),
                         ..Default::default()
-                    }),
-                    diagnostic: Some(lsp::DiagnosticClientCapabilities {
-                        dynamic_registration: Some(false),
-                        related_document_support: Some(true),
                     }),
                     publish_diagnostics: Some(lsp::PublishDiagnosticsClientCapabilities {
                         version_support: Some(true),
@@ -743,31 +655,11 @@ impl Client {
                         dynamic_registration: Some(false),
                         resolve_support: None,
                     }),
-                    document_link: Some(lsp::DocumentLinkClientCapabilities {
-                        dynamic_registration: Some(false),
-                        tooltip_support: Some(false),
-                    }),
-                    call_hierarchy: Some(lsp::DynamicRegistrationClientCapabilities {
-                        dynamic_registration: Some(false),
-                    }),
-                    document_symbol: Some(lsp::DocumentSymbolClientCapabilities {
-                        dynamic_registration: Some(false),
-                        symbol_kind: Some(lsp::SymbolKindCapability {
-                            value_set: Some(lsp::SymbolKind::all()),
-                        }),
-                        hierarchical_document_symbol_support: Some(false),
-                        ..Default::default()
-                    }),
                     ..Default::default()
                 }),
                 window: Some(lsp::WindowClientCapabilities {
-                    show_message: Some(lsp::ShowMessageRequestClientCapabilities {
-                        message_action_item: Some(lsp::MessageActionItemCapabilities {
-                            additional_properties_support: Some(true),
-                        }),
-                    }),
                     work_done_progress: Some(true),
-                    show_document: Some(lsp::ShowDocumentClientCapabilities { support: true }),
+                    ..Default::default()
                 }),
                 general: Some(lsp::GeneralClientCapabilities {
                     position_encodings: Some(vec![
@@ -788,14 +680,14 @@ impl Client {
             work_done_progress_params: lsp::WorkDoneProgressParams::default(),
         };
 
-        self.call::<lsp::request::Initialize>(params).await
+        self.request::<lsp::request::Initialize>(params).await
     }
 
     pub async fn shutdown(&self) -> Result<()> {
-        self.call::<lsp::request::Shutdown>(()).await
+        self.request::<lsp::request::Shutdown>(()).await
     }
 
-    pub fn exit(&self) {
+    pub fn exit(&self) -> impl Future<Output = Result<()>> {
         self.notify::<lsp::notification::Exit>(())
     }
 
@@ -803,98 +695,35 @@ impl Client {
     /// early if server responds with an error.
     pub async fn shutdown_and_exit(&self) -> Result<()> {
         self.shutdown().await?;
-        self.exit();
-        Ok(())
+        self.exit().await
     }
 
-    /// Sends the LSP shutdown request followed immediately by the exit
-    /// notification, without waiting for the shutdown response (fire-and-forget).
-    /// The server receives both in order and exits on its own; any late shutdown
-    /// response is discarded. Quitting therefore never blocks on a slow server
-    /// (e.g. gopls flushing ~1k log messages before it would answer `shutdown`).
-    ///
-    /// The child process is not waited on here: it is killed by `kill_on_drop`
-    /// when this `Client` is dropped. `close_language_servers` first gives a short
-    /// grace window so the `exit` reaches stdin and well-behaved servers can begin
-    /// exiting before the kill.
-    pub fn force_shutdown(&self) {
-        let request = jsonrpc::MethodCall {
-            jsonrpc: Some(jsonrpc::Version::V2),
-            id: self.next_request_id(),
-            method: <lsp::request::Shutdown as lsp::request::Request>::METHOD.to_string(),
-            params: jsonrpc::Params::None,
-        };
-        // The response receiver is dropped immediately; we do not wait for a reply.
-        let (chan, _) = tokio::sync::mpsc::channel(1);
-        let _ = self.server_tx.send(Payload::Request {
-            chan,
-            value: request,
-        });
-        self.exit();
-    }
-
-    /// Resolves once the `exit` notification has been written to the server's stdin
-    /// (i.e. helix's *outbound* write completed — independent of how slow the server
-    /// is, since it doesn't wait for any server response).
-    pub async fn wait_shutdown_flushed(&self) {
-        self.shutdown_flushed.notified().await;
+    /// Forcefully shuts down the language server ignoring any errors.
+    pub async fn force_shutdown(&self) -> Result<()> {
+        if let Err(e) = self.shutdown().await {
+            log::warn!("language server failed to terminate gracefully - {}", e);
+        }
+        self.exit().await
     }
 
     // -------------------------------------------------------------------------------------------
     // Workspace
     // -------------------------------------------------------------------------------------------
 
-    pub fn did_change_configuration(&self, settings: Value) {
+    pub fn did_change_configuration(&self, settings: Value) -> impl Future<Output = Result<()>> {
         self.notify::<lsp::notification::DidChangeConfiguration>(
             lsp::DidChangeConfigurationParams { settings },
         )
     }
 
-    pub fn did_change_workspace(&self, added: Vec<WorkspaceFolder>, removed: Vec<WorkspaceFolder>) {
+    pub fn did_change_workspace(
+        &self,
+        added: Vec<WorkspaceFolder>,
+        removed: Vec<WorkspaceFolder>,
+    ) -> impl Future<Output = Result<()>> {
         self.notify::<DidChangeWorkspaceFolders>(DidChangeWorkspaceFoldersParams {
             event: WorkspaceFoldersChangeEvent { added, removed },
         })
-    }
-
-    fn file_operation_uri(path: &Path, is_dir: bool) -> Option<String> {
-        let url = if is_dir {
-            Url::from_directory_path(path)
-        } else {
-            Url::from_file_path(path)
-        };
-        Some(url.ok()?.to_string())
-    }
-
-    pub fn will_create(
-        &self,
-        path: &Path,
-        is_dir: bool,
-    ) -> Option<impl Future<Output = Result<Option<lsp::WorkspaceEdit>>>> {
-        let capabilities = self.file_operations_intests();
-        if !capabilities.will_create.has_interest(path, is_dir) {
-            return None;
-        }
-
-        let files = vec![lsp::FileCreate {
-            uri: Self::file_operation_uri(path, is_dir)?,
-        }];
-        Some(self.call_with_timeout::<lsp::request::WillCreateFiles>(
-            &lsp::CreateFilesParams { files },
-            5,
-        ))
-    }
-
-    pub fn did_create(&self, path: &Path, is_dir: bool) -> Option<()> {
-        let capabilities = self.file_operations_intests();
-        if !capabilities.did_create.has_interest(path, is_dir) {
-            return None;
-        }
-
-        let files = vec![lsp::FileCreate {
-            uri: Self::file_operation_uri(path, is_dir)?,
-        }];
-        self.notify::<lsp::notification::DidCreateFiles>(lsp::CreateFilesParams { files });
-        Some(())
     }
 
     pub fn will_rename(
@@ -902,65 +731,59 @@ impl Client {
         old_path: &Path,
         new_path: &Path,
         is_dir: bool,
-    ) -> Option<impl Future<Output = Result<Option<lsp::WorkspaceEdit>>>> {
+    ) -> Option<impl Future<Output = Result<lsp::WorkspaceEdit>>> {
         let capabilities = self.file_operations_intests();
         if !capabilities.will_rename.has_interest(old_path, is_dir) {
             return None;
         }
+        let url_from_path = |path| {
+            let url = if is_dir {
+                Url::from_directory_path(path)
+            } else {
+                Url::from_file_path(path)
+            };
+            Some(url.ok()?.to_string())
+        };
         let files = vec![lsp::FileRename {
-            old_uri: Self::file_operation_uri(old_path, is_dir)?,
-            new_uri: Self::file_operation_uri(new_path, is_dir)?,
+            old_uri: url_from_path(old_path)?,
+            new_uri: url_from_path(new_path)?,
         }];
-        Some(self.call_with_timeout::<lsp::request::WillRenameFiles>(
+        let request = self.call_with_timeout::<lsp::request::WillRenameFiles>(
             &lsp::RenameFilesParams { files },
             5,
-        ))
+        );
+
+        Some(async move {
+            let json = request.await?;
+            let response: Option<lsp::WorkspaceEdit> = serde_json::from_value(json)?;
+            Ok(response.unwrap_or_default())
+        })
     }
 
-    pub fn did_rename(&self, old_path: &Path, new_path: &Path, is_dir: bool) -> Option<()> {
+    pub fn did_rename(
+        &self,
+        old_path: &Path,
+        new_path: &Path,
+        is_dir: bool,
+    ) -> Option<impl Future<Output = std::result::Result<(), Error>>> {
         let capabilities = self.file_operations_intests();
         if !capabilities.did_rename.has_interest(new_path, is_dir) {
             return None;
         }
+        let url_from_path = |path| {
+            let url = if is_dir {
+                Url::from_directory_path(path)
+            } else {
+                Url::from_file_path(path)
+            };
+            Some(url.ok()?.to_string())
+        };
 
         let files = vec![lsp::FileRename {
-            old_uri: Self::file_operation_uri(old_path, is_dir)?,
-            new_uri: Self::file_operation_uri(new_path, is_dir)?,
+            old_uri: url_from_path(old_path)?,
+            new_uri: url_from_path(new_path)?,
         }];
-        self.notify::<lsp::notification::DidRenameFiles>(lsp::RenameFilesParams { files });
-        Some(())
-    }
-
-    pub fn will_delete(
-        &self,
-        path: &Path,
-        is_dir: bool,
-    ) -> Option<impl Future<Output = Result<Option<lsp::WorkspaceEdit>>>> {
-        let capabilities = self.file_operations_intests();
-        if !capabilities.will_delete.has_interest(path, is_dir) {
-            return None;
-        }
-
-        let files = vec![lsp::FileDelete {
-            uri: Self::file_operation_uri(path, is_dir)?,
-        }];
-        Some(self.call_with_timeout::<lsp::request::WillDeleteFiles>(
-            &lsp::DeleteFilesParams { files },
-            5,
-        ))
-    }
-
-    pub fn did_delete(&self, path: &Path, is_dir: bool) -> Option<()> {
-        let capabilities = self.file_operations_intests();
-        if !capabilities.did_delete.has_interest(path, is_dir) {
-            return None;
-        }
-
-        let files = vec![lsp::FileDelete {
-            uri: Self::file_operation_uri(path, is_dir)?,
-        }];
-        self.notify::<lsp::notification::DidDeleteFiles>(lsp::DeleteFilesParams { files });
-        Some(())
+        Some(self.notify::<lsp::notification::DidRenameFiles>(lsp::RenameFilesParams { files }))
     }
 
     // -------------------------------------------------------------------------------------------
@@ -973,7 +796,7 @@ impl Client {
         version: i32,
         doc: &Rope,
         language_id: String,
-    ) {
+    ) -> impl Future<Output = Result<()>> {
         self.notify::<lsp::notification::DidOpenTextDocument>(lsp::DidOpenTextDocumentParams {
             text_document: lsp::TextDocumentItem {
                 uri,
@@ -1100,7 +923,7 @@ impl Client {
         old_text: &Rope,
         new_text: &Rope,
         changes: &ChangeSet,
-    ) -> Option<()> {
+    ) -> Option<impl Future<Output = Result<()>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         // Return early if the server does not support document sync.
@@ -1132,14 +955,18 @@ impl Client {
             kind => unimplemented!("{:?}", kind),
         };
 
-        self.notify::<lsp::notification::DidChangeTextDocument>(lsp::DidChangeTextDocumentParams {
-            text_document,
-            content_changes: changes,
-        });
-        Some(())
+        Some(self.notify::<lsp::notification::DidChangeTextDocument>(
+            lsp::DidChangeTextDocumentParams {
+                text_document,
+                content_changes: changes,
+            },
+        ))
     }
 
-    pub fn text_document_did_close(&self, text_document: lsp::TextDocumentIdentifier) {
+    pub fn text_document_did_close(
+        &self,
+        text_document: lsp::TextDocumentIdentifier,
+    ) -> impl Future<Output = Result<()>> {
         self.notify::<lsp::notification::DidCloseTextDocument>(lsp::DidCloseTextDocumentParams {
             text_document,
         })
@@ -1151,7 +978,7 @@ impl Client {
         &self,
         text_document: lsp::TextDocumentIdentifier,
         text: &Rope,
-    ) -> Option<()> {
+    ) -> Option<impl Future<Output = Result<()>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         let include_text = match &capabilities.text_document_sync.as_ref()? {
@@ -1169,11 +996,12 @@ impl Client {
             lsp::TextDocumentSyncCapability::Kind(..) => false,
         };
 
-        self.notify::<lsp::notification::DidSaveTextDocument>(lsp::DidSaveTextDocumentParams {
-            text_document,
-            text: include_text.then_some(text.into()),
-        });
-        Some(())
+        Some(self.notify::<lsp::notification::DidSaveTextDocument>(
+            lsp::DidSaveTextDocumentParams {
+                text_document,
+                text: include_text.then_some(text.into()),
+            },
+        ))
     }
 
     pub fn completion(
@@ -1182,7 +1010,7 @@ impl Client {
         position: lsp::Position,
         work_done_token: Option<lsp::ProgressToken>,
         context: lsp::CompletionContext,
-    ) -> Option<impl Future<Output = Result<Option<lsp::CompletionResponse>>>> {
+    ) -> Option<impl Future<Output = Result<Value>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         // Return early if the server does not support completion.
@@ -1208,13 +1036,14 @@ impl Client {
         &self,
         completion_item: &lsp::CompletionItem,
     ) -> impl Future<Output = Result<lsp::CompletionItem>> {
-        self.call_with_ref::<lsp::request::ResolveCompletionItem>(completion_item)
+        let res = self.call_with_ref::<lsp::request::ResolveCompletionItem>(completion_item);
+        async move { Ok(serde_json::from_value(res.await?)?) }
     }
 
     pub fn resolve_code_action(
         &self,
-        code_action: &lsp::CodeAction,
-    ) -> Option<impl Future<Output = Result<lsp::CodeAction>>> {
+        code_action: lsp::CodeAction,
+    ) -> Option<impl Future<Output = Result<Value>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         // Return early if the server does not support resolving code actions.
@@ -1226,7 +1055,7 @@ impl Client {
             _ => return None,
         }
 
-        Some(self.call_with_ref::<lsp::request::CodeActionResolveRequest>(code_action))
+        Some(self.call::<lsp::request::CodeActionResolveRequest>(code_action))
     }
 
     pub fn text_document_signature_help(
@@ -1250,7 +1079,8 @@ impl Client {
             // lsp::SignatureHelpContext
         };
 
-        Some(self.call::<lsp::request::SignatureHelpRequest>(params))
+        let res = self.call::<lsp::request::SignatureHelpRequest>(params);
+        Some(async move { Ok(serde_json::from_value(res.await?)?) })
     }
 
     pub fn text_document_range_inlay_hints(
@@ -1258,7 +1088,7 @@ impl Client {
         text_document: lsp::TextDocumentIdentifier,
         range: lsp::Range,
         work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::InlayHint>>>>> {
+    ) -> Option<impl Future<Output = Result<Value>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         match capabilities.inlay_hint_provider {
@@ -1278,60 +1108,12 @@ impl Client {
         Some(self.call::<lsp::request::InlayHintRequest>(params))
     }
 
-    pub fn text_document_document_color(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Vec<lsp::ColorInformation>>>> {
-        self.capabilities.get().unwrap().color_provider.as_ref()?;
-        let params = lsp::DocumentColorParams {
-            text_document,
-            work_done_progress_params: lsp::WorkDoneProgressParams {
-                work_done_token: work_done_token.clone(),
-            },
-            partial_result_params: helix_lsp_types::PartialResultParams {
-                partial_result_token: work_done_token,
-            },
-        };
-
-        Some(self.call::<lsp::request::DocumentColor>(params))
-    }
-
-    pub fn text_document_document_link(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::DocumentLink>>>>> {
-        if !self.supports_feature(LanguageServerFeature::DocumentLinks) {
-            return None;
-        }
-
-        let params = lsp::DocumentLinkParams {
-            text_document,
-            work_done_progress_params: lsp::WorkDoneProgressParams { work_done_token },
-            partial_result_params: lsp::PartialResultParams::default(),
-        };
-
-        Some(self.call::<lsp::request::DocumentLinkRequest>(params))
-    }
-
-    pub fn resolve_document_link(
-        &self,
-        params: lsp::DocumentLink,
-    ) -> Option<impl Future<Output = Result<lsp::DocumentLink>>> {
-        if !self.supports_feature(LanguageServerFeature::DocumentLinks) {
-            return None;
-        }
-
-        Some(self.call::<lsp::request::DocumentLinkResolve>(params))
-    }
-
     pub fn text_document_hover(
         &self,
         text_document: lsp::TextDocumentIdentifier,
         position: lsp::Position,
         work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<lsp::Hover>>>> {
+    ) -> Option<impl Future<Output = Result<Value>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         // Return early if the server does not support hover.
@@ -1362,7 +1144,7 @@ impl Client {
         text_document: lsp::TextDocumentIdentifier,
         options: lsp::FormattingOptions,
         work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::TextEdit>>>>> {
+    ) -> Option<impl Future<Output = Result<Vec<lsp::TextEdit>>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         // Return early if the server does not support formatting.
@@ -1371,7 +1153,23 @@ impl Client {
             _ => return None,
         };
 
-        let options = self.get_merged_formatting_options(options);
+        // merge FormattingOptions with 'config.format'
+        let config_format = self
+            .config
+            .as_ref()
+            .and_then(|cfg| cfg.get("format"))
+            .and_then(|fmt| HashMap::<String, lsp::FormattingProperty>::deserialize(fmt).ok());
+
+        let options = if let Some(mut properties) = config_format {
+            // passed in options take precedence over 'config.format'
+            properties.extend(options.properties);
+            lsp::FormattingOptions {
+                properties,
+                ..options
+            }
+        } else {
+            options
+        };
 
         let params = lsp::DocumentFormattingParams {
             text_document,
@@ -1379,7 +1177,13 @@ impl Client {
             work_done_progress_params: lsp::WorkDoneProgressParams { work_done_token },
         };
 
-        Some(self.call::<lsp::request::Formatting>(params))
+        let request = self.call::<lsp::request::Formatting>(params);
+
+        Some(async move {
+            let json = request.await?;
+            let response: Option<Vec<lsp::TextEdit>> = serde_json::from_value(json)?;
+            Ok(response.unwrap_or_default())
+        })
     }
 
     pub fn text_document_range_formatting(
@@ -1388,7 +1192,7 @@ impl Client {
         range: lsp::Range,
         options: lsp::FormattingOptions,
         work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::TextEdit>>>>> {
+    ) -> Option<impl Future<Output = Result<Vec<lsp::TextEdit>>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         // Return early if the server does not support range formatting.
@@ -1397,8 +1201,6 @@ impl Client {
             _ => return None,
         };
 
-        let options = self.get_merged_formatting_options(options);
-
         let params = lsp::DocumentRangeFormattingParams {
             text_document,
             range,
@@ -1406,33 +1208,13 @@ impl Client {
             work_done_progress_params: lsp::WorkDoneProgressParams { work_done_token },
         };
 
-        Some(self.call::<lsp::request::RangeFormatting>(params))
-    }
+        let request = self.call::<lsp::request::RangeFormatting>(params);
 
-    pub fn text_document_diagnostic(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        previous_result_id: Option<String>,
-    ) -> Option<impl Future<Output = Result<lsp::DocumentDiagnosticReportResult>>> {
-        let capabilities = self.capabilities();
-
-        // Return early if the server does not support pull diagnostic.
-        let identifier = match capabilities.diagnostic_provider.as_ref()? {
-            lsp::DiagnosticServerCapabilities::Options(cap) => cap.identifier.clone(),
-            lsp::DiagnosticServerCapabilities::RegistrationOptions(cap) => {
-                cap.diagnostic_options.identifier.clone()
-            }
-        };
-
-        let params = lsp::DocumentDiagnosticParams {
-            text_document,
-            identifier,
-            previous_result_id,
-            work_done_progress_params: lsp::WorkDoneProgressParams::default(),
-            partial_result_params: lsp::PartialResultParams::default(),
-        };
-
-        Some(self.call::<lsp::request::DocumentDiagnosticRequest>(params))
+        Some(async move {
+            let json = request.await?;
+            let response: Option<Vec<lsp::TextEdit>> = serde_json::from_value(json)?;
+            Ok(response.unwrap_or_default())
+        })
     }
 
     pub fn text_document_document_highlight(
@@ -1440,7 +1222,7 @@ impl Client {
         text_document: lsp::TextDocumentIdentifier,
         position: lsp::Position,
         work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::DocumentHighlight>>>>> {
+    ) -> Option<impl Future<Output = Result<Value>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         // Return early if the server does not support document highlight.
@@ -1473,7 +1255,7 @@ impl Client {
         text_document: lsp::TextDocumentIdentifier,
         position: lsp::Position,
         work_done_token: Option<lsp::ProgressToken>,
-    ) -> impl Future<Output = Result<T::Result>> {
+    ) -> impl Future<Output = Result<Value>> {
         let params = lsp::GotoDefinitionParams {
             text_document_position_params: lsp::TextDocumentPositionParams {
                 text_document,
@@ -1493,7 +1275,7 @@ impl Client {
         text_document: lsp::TextDocumentIdentifier,
         position: lsp::Position,
         work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<lsp::GotoDefinitionResponse>>>> {
+    ) -> Option<impl Future<Output = Result<Value>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         // Return early if the server does not support goto-definition.
@@ -1514,7 +1296,7 @@ impl Client {
         text_document: lsp::TextDocumentIdentifier,
         position: lsp::Position,
         work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<lsp::GotoDefinitionResponse>>>> {
+    ) -> Option<impl Future<Output = Result<Value>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         // Return early if the server does not support goto-declaration.
@@ -1539,7 +1321,7 @@ impl Client {
         text_document: lsp::TextDocumentIdentifier,
         position: lsp::Position,
         work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<lsp::GotoDefinitionResponse>>>> {
+    ) -> Option<impl Future<Output = Result<Value>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         // Return early if the server does not support goto-type-definition.
@@ -1563,7 +1345,7 @@ impl Client {
         text_document: lsp::TextDocumentIdentifier,
         position: lsp::Position,
         work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<lsp::GotoDefinitionResponse>>>> {
+    ) -> Option<impl Future<Output = Result<Value>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         // Return early if the server does not support goto-definition.
@@ -1588,7 +1370,7 @@ impl Client {
         position: lsp::Position,
         include_declaration: bool,
         work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::Location>>>>> {
+    ) -> Option<impl Future<Output = Result<Value>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         // Return early if the server does not support goto-reference.
@@ -1617,7 +1399,7 @@ impl Client {
     pub fn document_symbols(
         &self,
         text_document: lsp::TextDocumentIdentifier,
-    ) -> Option<impl Future<Output = Result<Option<lsp::DocumentSymbolResponse>>>> {
+    ) -> Option<impl Future<Output = Result<Value>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         // Return early if the server does not support document symbols.
@@ -1635,83 +1417,11 @@ impl Client {
         Some(self.call::<lsp::request::DocumentSymbolRequest>(params))
     }
 
-    pub fn prepare_call_hierarchy(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        position: lsp::Position,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::CallHierarchyItem>>>>> {
-        let capabilities = self.capabilities.get().unwrap();
-
-        match capabilities.call_hierarchy_provider {
-            Some(
-                lsp::CallHierarchyServerCapability::Simple(true)
-                | lsp::CallHierarchyServerCapability::Options(_),
-            ) => (),
-            _ => return None,
-        }
-
-        let params = lsp::CallHierarchyPrepareParams {
-            text_document_position_params: lsp::TextDocumentPositionParams {
-                text_document,
-                position,
-            },
-            work_done_progress_params: lsp::WorkDoneProgressParams::default(),
-        };
-
-        Some(self.call::<lsp::request::CallHierarchyPrepare>(params))
-    }
-
-    pub fn call_hierarchy_incoming(
-        &self,
-        item: lsp::CallHierarchyItem,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::CallHierarchyIncomingCall>>>>> {
-        let capabilities = self.capabilities.get().unwrap();
-
-        match capabilities.call_hierarchy_provider {
-            Some(
-                lsp::CallHierarchyServerCapability::Simple(true)
-                | lsp::CallHierarchyServerCapability::Options(_),
-            ) => (),
-            _ => return None,
-        }
-
-        let params = lsp::CallHierarchyIncomingCallsParams {
-            item,
-            work_done_progress_params: lsp::WorkDoneProgressParams::default(),
-            partial_result_params: lsp::PartialResultParams::default(),
-        };
-
-        Some(self.call::<lsp::request::CallHierarchyIncomingCalls>(params))
-    }
-
-    pub fn call_hierarchy_outgoing(
-        &self,
-        item: lsp::CallHierarchyItem,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::CallHierarchyOutgoingCall>>>>> {
-        let capabilities = self.capabilities.get().unwrap();
-
-        match capabilities.call_hierarchy_provider {
-            Some(
-                lsp::CallHierarchyServerCapability::Simple(true)
-                | lsp::CallHierarchyServerCapability::Options(_),
-            ) => (),
-            _ => return None,
-        }
-
-        let params = lsp::CallHierarchyOutgoingCallsParams {
-            item,
-            work_done_progress_params: lsp::WorkDoneProgressParams::default(),
-            partial_result_params: lsp::PartialResultParams::default(),
-        };
-
-        Some(self.call::<lsp::request::CallHierarchyOutgoingCalls>(params))
-    }
-
     pub fn prepare_rename(
         &self,
         text_document: lsp::TextDocumentIdentifier,
         position: lsp::Position,
-    ) -> Option<impl Future<Output = Result<Option<lsp::PrepareRenameResponse>>>> {
+    ) -> Option<impl Future<Output = Result<Value>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         match capabilities.rename_provider {
@@ -1731,10 +1441,7 @@ impl Client {
     }
 
     // empty string to get all symbols
-    pub fn workspace_symbols(
-        &self,
-        query: String,
-    ) -> Option<impl Future<Output = Result<Option<lsp::WorkspaceSymbolResponse>>>> {
+    pub fn workspace_symbols(&self, query: String) -> Option<impl Future<Output = Result<Value>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         // Return early if the server does not support workspace symbols.
@@ -1757,7 +1464,7 @@ impl Client {
         text_document: lsp::TextDocumentIdentifier,
         range: lsp::Range,
         context: lsp::CodeActionContext,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::CodeActionOrCommand>>>>> {
+    ) -> Option<impl Future<Output = Result<Value>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         // Return early if the server does not support code actions.
@@ -1785,7 +1492,7 @@ impl Client {
         text_document: lsp::TextDocumentIdentifier,
         position: lsp::Position,
         new_name: String,
-    ) -> Option<impl Future<Output = Result<Option<lsp::WorkspaceEdit>>>> {
+    ) -> Option<impl Future<Output = Result<lsp::WorkspaceEdit>>> {
         if !self.supports_feature(LanguageServerFeature::RenameSymbol) {
             return None;
         }
@@ -1801,13 +1508,16 @@ impl Client {
             },
         };
 
-        Some(self.call::<lsp::request::Rename>(params))
+        let request = self.call::<lsp::request::Rename>(params);
+
+        Some(async move {
+            let json = request.await?;
+            let response: Option<lsp::WorkspaceEdit> = serde_json::from_value(json)?;
+            Ok(response.unwrap_or_default())
+        })
     }
 
-    pub fn command(
-        &self,
-        command: lsp::Command,
-    ) -> Option<impl Future<Output = Result<Option<Value>>>> {
+    pub fn command(&self, command: lsp::Command) -> Option<impl Future<Output = Result<Value>>> {
         let capabilities = self.capabilities.get().unwrap();
 
         // Return early if the language server does not support executing commands.
@@ -1824,7 +1534,10 @@ impl Client {
         Some(self.call::<lsp::request::ExecuteCommand>(params))
     }
 
-    pub fn did_change_watched_files(&self, changes: Vec<lsp::FileEvent>) {
+    pub fn did_change_watched_files(
+        &self,
+        changes: Vec<lsp::FileEvent>,
+    ) -> impl Future<Output = std::result::Result<(), Error>> {
         self.notify::<lsp::notification::DidChangeWatchedFiles>(lsp::DidChangeWatchedFilesParams {
             changes,
         })
