@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use arc_swap::ArcSwap;
 use gix::filter::plumbing::driver::apply::Delay;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gix::bstr::ByteSlice;
@@ -27,7 +27,7 @@ fn get_repo_dir(file: &Path) -> Result<&Path> {
     file.parent().context("file has no parent directory")
 }
 
-pub fn get_diff_base(file: &Path, trust_full: bool) -> Result<Vec<u8>> {
+pub fn get_diff_base(file: &Path, diff_base_revision: Option<&str>) -> Result<Vec<u8>> {
     debug_assert!(!file.exists() || file.is_file());
     debug_assert!(file.is_absolute());
     let file = gix::path::realpath(file).context("resolve symlinks")?;
@@ -35,22 +35,20 @@ pub fn get_diff_base(file: &Path, trust_full: bool) -> Result<Vec<u8>> {
     // TODO cache repository lookup
 
     let repo_dir = get_repo_dir(&file)?;
-    let repo = open_repo(repo_dir, trust_full)
+    let repo = open_repo(repo_dir)
         .context("failed to open git repo")?
         .to_thread_local();
-    let head = repo.head_commit()?;
-    let file_oid = find_file_in_commit(&repo, &head, &file)?;
+    let diff_base = resolve_diff_base_commit(&repo, diff_base_revision)?;
+    let file_oid = match find_file_in_commit(&repo, &diff_base, &file)? {
+        Some(file_oid) => file_oid,
+        None if diff_base_revision.is_some() => return Ok(Vec::new()),
+        None => bail!("file is untracked"),
+    };
 
     let file_object = repo.find_object(file_oid)?;
     let data = file_object.detach().data;
     // Get the actual data that git would make out of the git object.
     // This will apply the user's git config or attributes like crlf conversions.
-    //
-    // The whole filter pipeline still runs in untrusted (`Trust::Reduced`) mode so built-in
-    // conversions like autocrlf keep working, but gix drops `filter.*.clean` / `filter.*.smudge`
-    // drivers defined in untrusted (repository-local) config, so those external programs are not
-    // executed unless the workspace was explicitly trusted. This relies on `open_repo` forcing the
-    // trust level instead of letting gix re-derive it from `.git` ownership; see the note there.
     if let Some(work_dir) = repo.workdir() {
         let rela_path = file.strip_prefix(work_dir)?;
         let rela_path = gix::path::try_into_bstr(rela_path)?;
@@ -65,13 +63,35 @@ pub fn get_diff_base(file: &Path, trust_full: bool) -> Result<Vec<u8>> {
     }
 }
 
-pub fn get_current_head_name(file: &Path, trust_full: bool) -> Result<Arc<ArcSwap<Box<str>>>> {
+pub fn ensure_diff_base(file: &Path, diff_base_revision: &str) -> Result<()> {
+    debug_assert!(file.is_absolute());
+    let file = gix::path::realpath(file).context("resolve symlinks")?;
+    let repo_dir = get_repo_dir(&file)?;
+    let repo = open_repo(repo_dir)
+        .context("failed to open git repo")?
+        .to_thread_local();
+    resolve_diff_base_commit(&repo, Some(diff_base_revision))?;
+    Ok(())
+}
+
+pub fn get_repo_root(file: &Path) -> Result<PathBuf> {
+    debug_assert!(file.is_absolute());
+    let file = gix::path::realpath(file).context("resolve symlinks")?;
+    let repo_dir = get_repo_dir(&file)?;
+    let repo = open_repo(repo_dir)
+        .context("failed to open git repo")?
+        .to_thread_local();
+    let work_dir = repo.workdir().context("repo has no worktree")?;
+    gix::path::realpath(work_dir).context("resolve repo worktree")
+}
+
+pub fn get_current_head_name(file: &Path) -> Result<Arc<ArcSwap<Box<str>>>> {
     debug_assert!(!file.exists() || file.is_file());
     debug_assert!(file.is_absolute());
     let file = gix::path::realpath(file).context("resolve symlinks")?;
 
     let repo_dir = get_repo_dir(&file)?;
-    let repo = open_repo(repo_dir, trust_full)
+    let repo = open_repo(repo_dir)
         .context("failed to open git repo")?
         .to_thread_local();
     let head_ref = repo.head_ref()?;
@@ -85,33 +105,18 @@ pub fn get_current_head_name(file: &Path, trust_full: bool) -> Result<Arc<ArcSwa
     Ok(Arc::new(ArcSwap::from_pointee(name.into_boxed_str())))
 }
 
-pub fn for_each_changed_file(
-    cwd: &Path,
-    trust_full: bool,
-    f: impl Fn(Result<FileChange>) -> bool,
-) -> Result<()> {
-    status(&open_repo(cwd, trust_full)?.to_thread_local(), f)
+pub fn for_each_changed_file(cwd: &Path, f: impl Fn(Result<FileChange>) -> bool) -> Result<()> {
+    status(&open_repo(cwd)?.to_thread_local(), f)
 }
 
-fn open_repo(path: &Path, trust_full: bool) -> Result<ThreadSafeRepository> {
-    // `trust_full` is the workspace-trust decision made by the caller, and it must be the
-    // authority on the gix trust level. gix's own discovery (`discover_*`) ignores a
-    // caller-supplied trust level: it always re-derives trust from `.git` ownership, so a malicious
-    // `.git/config` in a user-owned directory would be opened as `Trust::Full` regardless of our
-    // gate. Worse, the GIT_DIR-environment branch of that discovery panics because it never sets a
-    // trust level at all. So we split discovery from opening: find the repository path ourselves,
-    // then `open_opts(..).with(trust)`, which forces the trust level and skips gix's ownership
-    // check. Under `Trust::Reduced`, gix then refuses to honor untrusted repository-local config
-    // such as `filter.*` smudge/clean drivers.
+fn open_repo(path: &Path) -> Result<ThreadSafeRepository> {
+    // custom open options
+    let mut git_open_opts_map = gix::sec::trust::Mapping::<gix::open::Options>::default();
 
-    let trust = if trust_full {
-        gix::sec::Trust::Full
-    } else {
-        gix::sec::Trust::Reduced
-    };
-
-    // On Windows various configuration options are bundled as part of the git installation. The
-    // lookup is expensive; only do it there.
+    // On windows various configuration options are bundled as part of the installations
+    // This path depends on the install location of git and therefore requires some overhead to lookup
+    // This is basically only used on windows and has some overhead hence it's disabled on other platforms.
+    // `gitoxide` doesn't use this as default
     let config = gix::open::permissions::Config {
         system: true,
         git: true,
@@ -120,28 +125,30 @@ fn open_repo(path: &Path, trust_full: bool) -> Result<ThreadSafeRepository> {
         includes: true,
         git_binary: cfg!(windows),
     };
-
-    let permissions = gix::open::Permissions {
+    // change options for config permissions without touching anything else
+    git_open_opts_map.reduced = git_open_opts_map
+        .reduced
+        .permissions(gix::open::Permissions {
+            config,
+            ..gix::open::Permissions::default_for_level(gix::sec::Trust::Reduced)
+        });
+    git_open_opts_map.full = git_open_opts_map.full.permissions(gix::open::Permissions {
         config,
-        ..gix::open::Permissions::default_for_level(trust)
-    };
+        ..gix::open::Permissions::default_for_level(gix::sec::Trust::Full)
+    });
 
-    let discover_options = gix::discover::upwards::Options {
+    let open_options = gix::discover::upwards::Options {
         dot_git_only: true,
         ..Default::default()
     };
-    let (repo_path, _trust_from_ownership) = gix::discover::upwards_opts(path, discover_options)
-        .context("failed to discover git repo")?;
-    let (git_dir, _work_dir) = repo_path.into_repository_and_work_tree_directories();
 
-    let options = gix::open::Options::default()
-        .permissions(permissions)
-        // `git_dir` is the discovered `.git` directory (or a linked-worktree git dir), so open it
-        // as-is rather than letting gix append `.git` again.
-        .open_path_as_is(true)
-        .with(trust);
+    let res = ThreadSafeRepository::discover_with_environment_overrides_opts(
+        path,
+        open_options,
+        git_open_opts_map,
+    )?;
 
-    Ok(ThreadSafeRepository::open_opts(git_dir, options)?)
+    Ok(res)
 }
 
 /// Emulates the result of running `git status` from the command line.
@@ -220,19 +227,42 @@ fn status(repo: &Repository, f: impl Fn(Result<FileChange>) -> bool) -> Result<(
 }
 
 /// Finds the object that contains the contents of a file at a specific commit.
-fn find_file_in_commit(repo: &Repository, commit: &Commit, file: &Path) -> Result<ObjectId> {
+fn find_file_in_commit(
+    repo: &Repository,
+    commit: &Commit,
+    file: &Path,
+) -> Result<Option<ObjectId>> {
     let repo_dir = repo.workdir().context("repo has no worktree")?;
     let rel_path = file.strip_prefix(repo_dir)?;
     let tree = commit.tree()?;
-    let tree_entry = tree
-        .lookup_entry_by_path(rel_path)?
-        .context("file is untracked")?;
+    let Some(tree_entry) = tree.lookup_entry_by_path(rel_path)? else {
+        return Ok(None);
+    };
     match tree_entry.mode().kind() {
         // not a file, everything is new, do not show diff
         mode @ (EntryKind::Tree | EntryKind::Commit | EntryKind::Link) => {
             bail!("entry at {} is not a file but a {mode:?}", file.display())
         }
         // found a file
-        EntryKind::Blob | EntryKind::BlobExecutable => Ok(tree_entry.object_id()),
+        EntryKind::Blob | EntryKind::BlobExecutable => Ok(Some(tree_entry.object_id())),
     }
+}
+
+fn resolve_diff_base_commit<'repo>(
+    repo: &'repo Repository,
+    diff_base_revision: Option<&str>,
+) -> Result<Commit<'repo>> {
+    let Some(diff_base_revision) = diff_base_revision else {
+        return Ok(repo.head_commit()?);
+    };
+
+    if let Ok(mut reference) = repo.find_reference(diff_base_revision) {
+        return Ok(reference.peel_to_commit()?);
+    }
+
+    if let Ok(object_id) = diff_base_revision.parse::<ObjectId>() {
+        return Ok(repo.find_commit(object_id)?);
+    }
+
+    bail!("could not resolve git diff base '{diff_base_revision}' as a branch or commit SHA")
 }
