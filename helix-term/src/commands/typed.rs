@@ -1,6 +1,7 @@
 use std::fmt::Write;
 use std::io::BufReader;
 use std::ops::{self, Deref};
+use std::sync::LazyLock;
 
 use crate::job::Job;
 
@@ -1650,9 +1651,6 @@ fn reload_all(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> 
         // Every doc is guaranteed to have at least 1 view at this point.
         let view = view_mut!(cx.editor, view_ids[0]);
 
-        // Ensure that the view is synced with the document's history.
-        view.sync_changes(doc);
-
         if let Err(error) = doc.reload(
             view,
             &cx.editor.diff_providers,
@@ -1672,13 +1670,6 @@ fn reload_all(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> 
         for view_id in view_ids {
             let view = view_mut!(cx.editor, view_id);
             if view.doc.eq(&doc_id) {
-                // Reloading commits the diff against disk through the first view
-                // only (above). Any other view onto this document is left
-                // pointing at the pre-reload revision, so sync it now; otherwise
-                // its jumplist entries keep referencing the old (e.g. larger)
-                // text and a later commit panics when mapping them through a
-                // changeset whose pre-image no longer contains them.
-                view.sync_changes(doc);
                 view.ensure_cursor_in_view(doc, scrolloff);
             }
         }
@@ -2254,7 +2245,7 @@ pub(super) fn goto_line_number(
                 .expect("update_goto_line_number_preview should always set last_selection");
 
             let (view, doc) = current!(cx.editor);
-            view.push_jump(doc, (doc.id(), last_selection));
+            view.push_jump_to(doc, last_selection);
         }
 
         // When a user hits backspace and there are no numbers left,
@@ -2576,13 +2567,24 @@ fn reflow(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyho
 
     let rope = doc.text();
 
-    let selection = doc.selection(view.id);
-    let transaction = Transaction::change_by_selection(rope, selection, |range| {
-        let fragment = range.fragment(rope.slice(..));
-        let reflowed_text = helix_core::wrap::reflow_hard_wrap(&fragment, text_width);
+    let comment_tokens: Vec<&str> = doc
+        .language_config()
+        .and_then(|config| config.comment_tokens.as_deref())
+        .map(|tokens| tokens.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let options = helix_core::wrap::ReflowOptions {
+        text_width,
+        tab_width: doc.tab_width(),
+        line_ending: doc.line_ending.as_str(),
+        comment_tokens: &comment_tokens,
+    };
 
-        (range.from(), range.to(), Some(reflowed_text))
-    });
+    let changes: Vec<_> = doc
+        .selection(view.id)
+        .line_ranges(rope.slice(..))
+        .flat_map(|(start, end)| helix_core::wrap::reflow(rope.slice(..), start, end, &options))
+        .collect();
+    let transaction = Transaction::change(rope, changes.into_iter());
 
     doc.apply(&transaction, view.id);
     doc.append_changes_to_history(view);
@@ -4212,8 +4214,8 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
     }
 ];
 
-pub static TYPABLE_COMMAND_MAP: Lazy<HashMap<&'static str, &'static TypableCommand>> =
-    Lazy::new(|| {
+pub static TYPABLE_COMMAND_MAP: LazyLock<HashMap<&'static str, &'static TypableCommand>> =
+    LazyLock::new(|| {
         TYPABLE_COMMAND_LIST
             .iter()
             .flat_map(|cmd| {
